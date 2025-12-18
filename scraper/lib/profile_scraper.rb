@@ -14,71 +14,80 @@ class ProfileScraper
 
   def scrape_profile
     html = fetch_profile_html
-    json = extract_next_data(html)
-    parse_profile(json)
+    parse_profile(html)
   rescue StandardError => e
-    warn "Primary method failed: #{e.message}"
-    scrape_via_public_api
+    warn "Failed to scrape profile for #{@username}: #{e.message}"
+    nil
   end
 
   private
 
+  # ------------------ fetch HTML ------------------
   def fetch_profile_html
-    url = "#{BASE_URL}/#{URI.encode_www_form_component(@username)}/"
-    response = HTTParty.get(url, headers: browser_headers, timeout: 10)
-    raise "HTTP #{response.code}" unless response.success?
-    response.body
+    retries = 0
+    begin
+      url = "#{BASE_URL}/#{URI.encode_www_form_component(@username)}/"
+      response = HTTParty.get(url, headers: browser_headers, timeout: 10)
+      raise "HTTP #{response.code}" unless response.success?
+
+      html = response.body
+      raise 'Empty HTML' if html.strip.empty?
+
+      html
+    rescue StandardError => e
+      retries += 1
+      if retries <= 3
+        sleep 2**retries # exponential backoff
+        retry
+      else
+        raise e
+      end
+    end
   end
 
-  def extract_next_data(html)
+  # ------------------ parse HTML ------------------
+  def parse_profile(html)
     doc = Nokogiri::HTML(html)
-    script = doc.at_css('script#__NEXT_DATA__')
-    raise '__NEXT_DATA__ not found' unless script
-    JSON.parse(script.text)
-  end
 
-  def parse_profile(data)
-    user = data.dig('props', 'pageProps', 'user')
-    raise 'User data missing' unless user
+    meta_description = doc.at('meta[property="og:description"]')&.[]('content')
+    meta_image       = doc.at('meta[property="og:image"]')&.[]('content')
+    title_tag        = doc.at('title')&.text
 
-    build_profile_hash(user)
-  end
+    raise 'Profile data not found in HTML' unless meta_description && title_tag
 
-  def scrape_via_public_api
-    url = "#{BASE_URL}/api/v1/users/web_profile_info/?username=#{@username}"
+    # Example meta_description: "292M Followers, 911 Following, 8,836 Posts - See Instagram photos and videos from lilbieber (@lilbieber)"
+    # followers, following, posts_count = meta_description.scan(/([\d,\.]+) Followers, ([\d,\.]+) Following, ([\d,\.]+) Posts/).flatten
+    matches = meta_description.match(/([\d,.KM]+)\s+Followers,\s+([\d,.KM]+)\s+Following,\s+([\d,.KM]+)\s+Posts/)
+    followers, following, posts_count = matches.captures if matches
 
-    response = HTTParty.get(
-      url,
-      headers: browser_headers.merge(
-        'X-IG-App-ID' => '936619743392459' # required header
-      ),
-      timeout: 10
-    )
+    followers = parse_count(followers)
+    following = parse_count(following)
+    posts_count = parse_count(posts_count)
 
-    raise "Fallback HTTP #{response.code}" unless response.success?
-
-    user = response.dig('data', 'user')
-    raise 'Fallback user data missing' unless user
-
-    build_profile_hash(user)
-  rescue StandardError => e
-    warn "Fallback failed: #{e.message}"
-    nil
-  end
-
-  def build_profile_hash(user)
     {
-      username: user['username'],
-      full_name: user['full_name'],
-      biography: user['biography'],
-      follower_count: user.dig('edge_followed_by', 'count')&.to_i,
-      following_count: user.dig('edge_follow', 'count'),
-      posts_count: user.dig('edge_owner_to_timeline_media', 'count'),
-      profile_picture_url: user['profile_pic_url_hd'],
-      is_verified: user['is_verified'],
-      category: user['category_name'],
-      external_url: user['external_url']
+      username: @username,
+      full_name: extract_full_name(title_tag),
+      biography: extract_meta_description(doc),
+      follower_count: followers,
+      following_count: following,
+      posts_count: posts_count,
+      profile_picture_url: meta_image,
+      is_verified: verified?(doc),
+      category: extract_category(doc),
+      external_url: extract_external_url(doc)
     }
+  end
+
+  def parse_count(str)
+    return 0 if str.nil?
+    str = str.gsub(',', '').upcase
+    if str.end_with?('M')
+      (str.to_f * 1_000_000).to_i
+    elsif str.end_with?('K')
+      (str.to_f * 1_000).to_i
+    else
+      str.to_i
+    end
   end
 
   def browser_headers
@@ -97,5 +106,32 @@ class ProfileScraper
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
       'Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X)'
     ]
+  end
+
+  def str
+    return 0 unless str
+    str.gsub(/[^\d]/, '').to_i
+  end
+
+  def extract_full_name(title)
+    title.match(/^(.*?) \(@#{@username}\)/)&.captures&.first || ''
+  end
+
+  def extract_meta_description(doc)
+    doc.at('meta[name="description"]')&.[]('content') || ''
+  end
+
+  def verified?(doc)
+    return nil if doc.css('svg').empty?
+    !doc.css('svg[aria-label="Verified"]').empty?
+  end
+
+  def extract_category(doc)
+    # category appears sometimes in profile header
+    doc.at('a[href*="/explore/locations"]')&.text
+  end
+
+  def extract_external_url(doc)
+    doc.at('a[href^="http"]')&.[]('href')
   end
 end
