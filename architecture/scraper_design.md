@@ -2,67 +2,97 @@
 
 ## 1. Data Access Strategy
 
-### HTML + Embedded JSON
-- Instagram profile pages include a `<script type="application/ld+json">` and `window._sharedData` containing profile info and initial posts.
-- Use **Nokogiri** to parse HTML and extract embedded JSON.
+### HTML Parsing
+- Use **Nokogiri** to parse public Instagram profile pages.
+- Extract profile metadata from:
+  - OpenGraph meta tags (`og:description`, `og:image`)
+  - `<title>` tag
+  - Embedded JSON if present (e.g., `window._sharedData` or `<script type="application/ld+json">`)
+- Note: **verified badges and posts are no longer available in raw HTML**, they are rendered dynamically via JavaScript. Pure HTML parsers will see empty results.
 
-### GraphQL Queries for Pagination
+### GraphQL Queries for Post Pagination
 - Instagram GraphQL endpoints provide paginated post data.
 - Each query requires:
-  - `query_hash` (specific to IG endpoint)
-  - `variables` (user ID, pagination cursor, number of posts to fetch)
-- Parse JSON response to fetch posts and metadata.
+  - `query_hash` (endpoint-specific)
+  - `variables` (numeric user ID, pagination cursor, number of posts)
+- Limitations:
+  - Numeric `user_id` is not reliably exposed in public HTML
+  - Anonymous access may be restricted or blocked
+  - Scraper **gracefully skips** post scraping when `user_id` is unavailable
 
-### No O-Auth / Session Required
-- System uses **public endpoints only**; no login or Puppeteer/browser automation.
-- Rotate **user-agents** to prevent bot detection.
-- Optional: support **public proxies** for scaling.
+### Public-Only Access
+- No OAuth, login, cookies, or browser automation required.
+- Rotate **user-agents** to reduce request fingerprinting.
+- Optional: support public proxies for higher-scale scraping.
 
 ---
 
 ## 2. Scraper Structure
 
 ### Worker Flow
-- A queue stores usernames to scrape (e.g., from a discovery service or static list).
-- Worker threads pull usernames, scrape profile + posts, and output JSON.
+- Queue stores usernames to scrape (from discovery service or static list).
+- Worker threads process usernames:
+  - Fetch profile HTML
+  - Parse metadata (full name, followers, biography, etc.)
+  - Attempt post scraping via GraphQL (if `user_id` available)
+  - Output JSON files:
+    - `{username}_profile.json`
+    - `{username}_posts.json`
 - Each worker handles:
-  - HTTP request
-  - Parsing profile JSON
-  - Parsing posts via HTML and GraphQL
-  - Handling errors/retries/backoff
+  - HTTP requests
+  - Error handling and retries
+  - Exponential backoff on failures
 
 ### Error Handling & Resilience
-- HTTP errors → retry with exponential backoff.
-- 429 Too Many Requests → pause worker for a cool-down period.
-- Detect temporary blocks using empty responses or HTML redirects.
-- Log errors for monitoring.
+- HTTP errors → retry with exponential backoff
+- 429 / rate limits → pause worker or queue retry
+- Empty responses / missing data → log structured errors
+- Always produce **deterministic JSON output**, even on partial or skipped scraping
 
-### Scalability
-- Use `Concurrent::ThreadPoolExecutor` (from **concurrent-ruby**) for worker threads.
-- Modular classes (`ProfileScraper`, `PostScraper`, `Worker`) allow easy extension.
-
----
+### Output Guarantees
+- Status codes: `success`, `partial`, `failed`, `skipped`
+- Error payloads are structured:
+  ```json
+  {
+    "status": "skipped",
+    "error": {
+      "reason": "missing_user_id",
+      "message": "Instagram does not expose numeric user IDs in public HTML. Post pagination via GraphQL requires user_id.",
+      "retryable": false
+    }
+  }
+```
 
 ## 3. Proxy & User-Agent Strategy
-- Maintain a pool of **user-agents** (desktop/mobile).
-- Optional **proxy rotation** for higher scale.
-- Each request randomly selects a user-agent (and optionally a proxy).
-
----
+- Pool of desktop & mobile user-agents for each request.
+- Optional proxy rotation for large-scale scraping.
+- Each HTTP request randomly selects a user-agent (and proxy if configured).
 
 ## 4. Raw Data Fields
 
 ### Profile
-- `username`, `full_name`, `bio`, `follower_count`, `following_count`, `posts_count`, `profile_image_url`, `category`, `is_verified`, `external_url`
+- `username`, `full_name`, `biography`, `follower_count`, `following_count`, `posts_count`
+- `profile_picture_url`, `category`, `is_verified`, `external_url`
 
-### Post
-- `id`, `shortcode`, `caption`, `like_count`, `view_count`, `timestamp`, `media_type`, `media_urls`, `location`, `permalink`
-
----
+### Post (when `user_id` available)
+- `id`, `shortcode`, `caption`, `like_count`, `comment_count`, `timestamp`
+- `media_type`, `media_url`, `permalink`
 
 ## 5. Frequency & Scheduling
-- **Profiles:** scrape once daily.
-- **Posts:** scrape hourly if needed (or every run).
-- System can scale to handle multiple accounts via queue and worker threads.
+- **Profiles:** scrape once daily
+- **Posts:** scrape hourly or per run if `user_id` is available
+- Supports multiple accounts via queue and worker threads
 
----
+## 6. Scalability & Extensibility
+- Modular classes: `ProfileScraper`, `PostScraper`, `Worker`
+- Stateless scrapers → horizontal scaling is trivial
+- Ready for:
+  - Sidekiq / background workers
+  - Cron jobs
+  - Queue-based orchestration
+  - Future API wrappers or adapters
+
+## 7. Limitations & Notes
+- Verified badges and posts are rendered via JavaScript; Ruby HTML parsers cannot see them.
+- Post scraping is limited by Instagram’s public endpoints; authentication is required for full access.
+- System designed for resilience, observability, and production-safe outputs without relying on brittle scraping methods.
