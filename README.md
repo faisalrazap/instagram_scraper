@@ -31,10 +31,17 @@ The system is designed to be **resilient, deterministic, and production-safe**, 
 - Gracefully degrades when data is unavailable
 
 ### Post Scraping
+
+Instagram no longer renders posts or verified badges in the raw HTML, they are loaded dynamically via JavaScript. Therefore, any pure HTML parser in Ruby (Nokogiri, Oga, Loofah, etc.) will see empty results.
+
 - Attempts public GraphQL pagination when a numeric `user_id` is available
 - Limits scraping via `max_posts`
 - Always produces deterministic JSON output
 - Skips gracefully when Instagram restrictions apply
+
+**Note:**
+Anonymous access to post pagination is currently restricted by Instagram.
+The scraper attempts the official public endpoint and fails gracefully when access is blocked.
 
 ---
 
